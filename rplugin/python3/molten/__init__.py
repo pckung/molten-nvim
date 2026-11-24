@@ -14,7 +14,13 @@ from molten.save_load import MoltenIOError, get_default_save_file, load, save
 from molten.moltenbuffer import MoltenKernel
 from molten.options import MoltenOptions
 from molten.outputbuffer import OutputBuffer
-from molten.outputchunks import AnimationOutputChunk, ImageOutputChunk, animation_frames_from_html
+from molten.outputchunks import (
+    AnimationOutputChunk,
+    ImageOutputChunk,
+    OutputStatus,
+    animation_frames_from_html,
+    clean_up_text,
+)
 from molten.position import DynamicPosition, Position
 from molten.runtime import get_available_kernels
 from molten.jupyter_server_api import JupyterAPIManager, resolve_kernel_id
@@ -656,6 +662,78 @@ class Molten:
             self.kernel_check(
                 f"MoltenEvaluateArgument %k {' '.join(args)}", self.nvim.current.buffer
             )
+
+    @pynvim.function("MoltenRunQuiet", sync=True)  # type: ignore
+    def function_run_quiet(self, args: List[Any]) -> Any:
+        """
+        Run `code` (args[0]) in the current buffer's kernel without attaching its output to the
+        buffer: it goes to a hidden scratch buffer instead, so no cell's output is replaced. It
+        runs in turn with the cells (molten's queue). Returns an id for MoltenQuietResult, or
+        "" when the buffer has no kernel.
+        """
+        code = str(args[0]) if args else ""
+        kernels = self._get_current_buf_kernels(False)
+        if not kernels or not code.strip():
+            return ""
+        kern = kernels[0]
+        buf = getattr(self, "_quiet_buf", None)
+        if buf is None or not self.nvim.api.buf_is_valid(buf):
+            buf = self.nvim.api.create_buf(False, True)
+            self._quiet_buf = buf
+        bufno = buf.number if hasattr(buf, "number") else int(buf)
+        # the code goes into the hidden buffer and the run covers it: molten drops runs whose span
+        # is empty, and their kernel messages would then go to the next cell
+        hidden = self.nvim.buffers[bufno]
+        lines = code.rstrip("\n").split("\n")
+        busy = bool(getattr(self, "_quiet_runs", {}))  # other quiet runs still waiting there
+        first = len(hidden) if busy and (len(hidden) > 1 or hidden[0] != "") else 0
+        if first == 0:
+            hidden[:] = lines
+        else:
+            hidden.append(lines)
+        last = first + len(lines) - 1
+        cell = CodeCell(
+            self.nvim,
+            DynamicPosition(self.nvim, self.extmark_namespace, bufno, first, 0),
+            DynamicPosition(
+                self.nvim, self.extmark_namespace, bufno, last, max(len(lines[-1]), 1), right_gravity=True
+            ),
+        )
+        # the file's own "selected" / "last run" cells stay as they were
+        keep = (kern.selected_cell, kern.last_run, kern.last_run_time)
+        kern.run_code(code, cell)
+        kern.selected_cell, kern.last_run, kern.last_run_time = keep
+        self._quiet_runs = getattr(self, "_quiet_runs", {})
+        self._quiet_count = getattr(self, "_quiet_count", 0) + 1
+        qid = str(self._quiet_count)
+        self._quiet_runs[qid] = (kern, cell)
+        return qid
+
+    @pynvim.function("MoltenQuietResult", sync=True)  # type: ignore
+    def function_quiet_result(self, args: List[Any]) -> Any:
+        """
+        The result of a MoltenRunQuiet run: {done = false} while it runs, then {done = true,
+        success = bool, text = its printed output / error}. Forgets the run once done.
+        """
+        runs = getattr(self, "_quiet_runs", {})
+        qid = str(args[0]) if args else ""
+        if qid not in runs:
+            return {"done": True, "success": False, "text": "unknown run"}
+        kern, cell = runs[qid]
+        if cell not in kern.outputs:
+            del runs[qid]
+            return {"done": True, "success": False, "text": "the run was cancelled"}
+        out = kern.outputs[cell].output
+        if out.status != OutputStatus.DONE:
+            return {"done": False}
+        text = "".join(getattr(chunk, "text", "") for chunk in out.chunks)
+        # don't keep it: it isn't part of any file (and mustn't end up in saved outputs)
+        del kern.outputs[cell]
+        kern.output_statuses.pop(cell, None)
+        if kern.current_output == cell:
+            kern.current_output = None
+        del runs[qid]
+        return {"done": True, "success": bool(out.success), "text": clean_up_text(text).strip()}
 
     @pynvim.command("MoltenEvaluateVisual", nargs="*", sync=True)  # type: ignore
     @nvimui  # type: ignore
@@ -1299,7 +1377,139 @@ class Molten:
                             "they're ready. q closes it, <Space> pauses",
                         )
                     return
+        # a video embedded as HTML (anim.to_html5_video()): play its frames the same way
+        video = self._html_video()
+        if video is not None:
+            if mode == "inline":
+                mode = "popup"  # there is no image in the output to animate in place
+            got = self._video_frames(video[0])
+            if got is None:
+                return
+            frames, interval = got
+            playing = self.nvim.exec_lua(
+                "return require('molten.animation').toggle(...)", [], frames, interval, mode
+            )
+            if playing:
+                notify_info(
+                    self.nvim,
+                    f"Loading {len(frames)} frames of the video; it starts playing when they're "
+                    "ready. q closes it, <Space> pauses (<leader>jf plays it in your video player)",
+                )
+            return
         notify_warn(self.nvim, "No animation in the output of the cell under the cursor")
+
+    def _html_video(self) -> Optional[Tuple[str, str, str]]:
+        """A video embedded in the output of the cell under the cursor as HTML (matplotlib's
+        `anim.to_html5_video()`, `IPython.display.Video(..., embed=True)`): written to a temporary
+        file. Returns (path, extension, html) or None."""
+        import base64
+        import re
+
+        for kern in self._get_current_buf_kernels(False) or []:
+            cell = kern._get_selected_span()
+            if cell is None or cell not in kern.outputs:
+                continue
+            for c in kern.outputs[cell].output.chunks:
+                html = (getattr(c, "jupyter_data", None) or {}).get("text/html")
+                if isinstance(html, list):
+                    html = "".join(html)
+                if not isinstance(html, str):
+                    continue
+                m = re.search(r'src="data:video/([\w.+-]+);base64,([^"]+)"', html)
+                if not m:
+                    continue
+                ext = {"quicktime": "mov", "ogg": "ogv", "x-matroska": "mkv"}.get(m.group(1), m.group(1))
+                cache = getattr(self, "_html_videos", {})
+                self._html_videos = cache
+                key = hash(html)
+                if key in cache and os.path.exists(cache[key]):
+                    return cache[key], ext, html
+                with kern.runtime._alloc_file(ext, "wb") as (path, file):
+                    file.write(base64.b64decode(re.sub(r"\s", "", m.group(2))))  # type: ignore
+                cache[key] = path
+                return path, ext, html
+        return None
+
+    def _video_frames(self, video: str) -> Optional[Tuple[List[str], float]]:
+        """The frames of a video file as PNGs (ffmpeg), and the time per frame in ms."""
+        import shutil
+        import subprocess
+        import tempfile
+
+        cache = getattr(self, "_video_frame_cache", {})
+        self._video_frame_cache = cache
+        if video in cache and all(os.path.exists(f) for f in cache[video][0]):
+            return cache[video]
+        if not shutil.which("ffmpeg"):
+            notify_warn(self.nvim, "Playing a video output needs ffmpeg (brew install ffmpeg)")
+            return None
+        interval = 100.0
+        if shutil.which("ffprobe"):
+            rate = subprocess.run(
+                ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                 "stream=r_frame_rate", "-of", "csv=p=0", video],
+                capture_output=True, text=True,
+            ).stdout.strip()
+            try:
+                num, den = (rate.split("/") + ["1"])[:2]
+                if float(num) > 0:
+                    interval = 1000.0 * float(den) / float(num)
+            except ValueError:
+                pass
+        folder = tempfile.mkdtemp(prefix="molten-video-frames-")
+        res = subprocess.run(["ffmpeg", "-v", "error", "-i", video, os.path.join(folder, "frame_%05d.png")],
+                             capture_output=True, text=True)
+        frames = sorted(os.path.join(folder, f) for f in os.listdir(folder) if f.endswith(".png"))
+        if res.returncode != 0 or not frames:
+            notify_warn(self.nvim, "Couldn't take the video apart: " + (res.stderr or "").strip()[-200:])
+            return None
+        cache[video] = (frames, interval)
+        return frames, interval
+
+    def _save_html_video(self, video: Tuple[str, str, str], args: List[Any]) -> None:
+        """MoltenSaveAnimation for a video output: copy it, or convert it with ffmpeg."""
+        import shutil
+        import subprocess
+
+        path, vext, html = video
+        if not args or not str(args[0]).strip():
+            name = self.nvim.funcs.expand("%:p:r") or os.path.join(os.getcwd(), "animation")
+            self.nvim.exec_lua("require('molten.animation').ask_save_path(...)", name + "_animation." + vext)
+            return
+        raw = str(args[0]).strip()
+        is_dir = raw.endswith("/") or raw.endswith(os.sep)
+        target = self.nvim.funcs.fnamemodify(os.path.expanduser(raw), ":p")
+        ext = "" if is_dir else os.path.splitext(target)[1].lower().lstrip(".")
+        os.makedirs(target if is_dir else os.path.dirname(target), exist_ok=True)
+        if ext == "html":
+            with open(target, "w", encoding="utf-8") as f:
+                f.write(f"<!doctype html>\n<html><head><meta charset='utf-8'></head><body>\n{html}\n</body></html>\n")
+            notify_info(self.nvim, f"Saved the video to {target} (opens in a browser)")
+            return
+        if ext == vext:
+            shutil.copyfile(path, target)
+            notify_info(self.nvim, f"Saved the video to {target}")
+            return
+        if not shutil.which("ffmpeg"):
+            notify_warn(self.nvim, f"Saving as .{ext or 'frames'} needs ffmpeg (brew install ffmpeg); .{vext} works without it")
+            return
+        if is_dir:
+            cmd = ["ffmpeg", "-y", "-v", "error", "-i", path, os.path.join(target, "frame_%05d.png")]
+        elif ext == "gif":
+            cmd = ["ffmpeg", "-y", "-v", "error", "-i", path, "-vf",
+                   "split[a][b];[a]palettegen[p];[b][p]paletteuse", "-loop", "0", target]
+        elif ext in ("mp4", "mov", "mkv", "webm"):
+            codec = ["-c:v", "libvpx-vp9", "-b:v", "0", "-crf", "30"] if ext == "webm" else \
+                ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18"]
+            cmd = ["ffmpeg", "-y", "-v", "error", "-i", path, *codec, target]
+        else:
+            notify_warn(self.nvim, f"Can't save as .{ext or '?'}: use .{vext}, .gif, .mp4, .mov, .webm, .mkv, .html or a folder/")
+            return
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode == 0:
+            notify_info(self.nvim, f"Saved the video to {target}")
+        else:
+            notify_warn(self.nvim, "Couldn't convert the video: " + (res.stderr or "").strip()[-300:])
 
     @pynvim.command("MoltenSaveAnimation", nargs="?", sync=True, complete="file")  # type: ignore
     @nvimui  # type: ignore
@@ -1324,6 +1534,9 @@ class Molten:
             if chunk is not None:
                 break
         if chunk is None:
+            video = self._html_video()
+            if video is not None:
+                return self._save_html_video(video, args)
             notify_warn(self.nvim, "No animation in the output of the cell under the cursor")
             return
         html = (chunk.jupyter_data or {}).get("text/html", "")
@@ -1405,6 +1618,20 @@ class Molten:
             if chunk is not None:
                 break
 
+        video = self._html_video() if chunk is None else None
+        if video is not None:
+            import hashlib
+
+            vid_id = hashlib.sha1(video[2].encode("utf-8", "replace")).hexdigest()[:16]
+            if state.get("open") and state.get("open_id") == vid_id:
+                self.nvim.exec_lua("require('molten.video').close()")
+                return
+            if state.get("exists") and state.get("stored_id") == vid_id:
+                self.nvim.exec_lua("require('molten.video').open(...)", vid_id)
+                return
+            source = self.nvim.funcs.expand("%:t") or None
+            self.nvim.exec_lua("require('molten.video').store_and_open(...)", video[0], vid_id, source)
+            return
         if chunk is None:
             # no animation here: close the player, or open the remembered video again
             if state.get("open"):

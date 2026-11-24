@@ -241,6 +241,34 @@ function M.encode_and_open(files, interval_ms, tmpdir, id, source)
   end)
 end
 
+--- A video file that already exists (a video output, e.g. matplotlib's to_html5_video()): copy it
+--- to the remembered video file and open it. Not an .mp4: converted with ffmpeg first.
+---@param src string
+---@param id string which video it is
+---@param source string? the file it came from
+function M.store_and_open(src, id, source)
+  local file = M.file()
+  vim.fn.mkdir(vim.fn.fnamemodify(file, ":h"), "p")
+  M.close() -- the player may hold the old file
+  local function done(ok, err)
+    if not ok then
+      return vim.notify("[Molten] couldn't prepare the video: " .. tostring(err), vim.log.levels.ERROR)
+    end
+    write_meta({ id = id, source = source, time = os.time() })
+    M.open(id)
+  end
+  vim.fn.delete(file)
+  if src:lower():match("%.mp4$") then
+    local ok, err = vim.uv.fs_copyfile(src, file)
+    return done(ok, err)
+  end
+  if vim.fn.executable("ffmpeg") == 0 then
+    return done(false, "it isn't an .mp4, and converting it needs ffmpeg (brew install ffmpeg)")
+  end
+  vim.system({ "ffmpeg", "-y", "-v", "error", "-i", src, "-c:v", "libx264", "-pix_fmt", "yuv420p", file },
+    { text = true }, vim.schedule_wrap(function(res) done(res.code == 0, res.stderr) end))
+end
+
 --- current state, for :MoltenOpenVideo (Python side)
 function M.state()
   local meta = M.meta()
