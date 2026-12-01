@@ -120,7 +120,12 @@ class JupyterRuntime:
         self.kernel_manager.restart_kernel()
 
     def run_code(self, code: str) -> None:
-        self.kernel_client.execute(code)
+        try:
+            self.kernel_client.execute(code)
+        except RuntimeError as e:  # e.g. the server can't be reached: a message, not a traceback
+            from molten.utils import MoltenException
+
+            raise MoltenException(str(e)) from None
 
     @contextmanager
     def _alloc_file(

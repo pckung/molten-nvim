@@ -114,7 +114,11 @@ class MoltenKernel:
         if not self.try_delete_overlapping_cells(span):
             return
         self.output_statuses[span] = OutputStatus.RUNNING
-        self.runtime.run_code(code)
+        try:
+            self.runtime.run_code(code)
+        except Exception:
+            self.output_statuses.pop(span, None)  # it never started
+            raise
 
         self.outputs[span] = OutputBuffer(
             self.nvim, self.canvas, self.extmark_namespace, self.options

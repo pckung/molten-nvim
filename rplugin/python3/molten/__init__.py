@@ -838,7 +838,15 @@ class Molten:
             pat = r'(^|[^\\])%k'
             c = re.sub(pat, lambda x: x[1] + kernels[0].kernel_id, command)
             c = c.replace(r"\%k", "%k") # un-escape escaped chars
-            self.nvim.command(c)
+            try:
+                self.nvim.command(c)
+            except pynvim.api.common.NvimError as err:
+                # the inner command's own "[Molten] ..." message (e.g. the server can't be
+                # reached) comes back here as an error: pass it on as that message, not a traceback
+                text = str(err)
+                if "[Molten] " in text:
+                    raise MoltenException(text.split("[Molten] ", 1)[1].strip()) from None
+                raise
         else:
             PROMPT = "Please select a kernel:"
             available_kernels = [kernel.kernel_id for kernel in kernels]

@@ -164,10 +164,46 @@ class JupyterAPIClient:
             "buffers": [],
         }
 
+    def reconnect(self) -> None:
+        """Open a new connection to the same kernel after the old one dropped (the tunnel died,
+        the Mac slept, the server closed it...). The kernel and its variables are untouched.
+        Raises RuntimeError with a plain explanation when that isn't possible."""
+        try:
+            if self._socket is not None:
+                self._socket.close()
+        except Exception:
+            pass
+        try:
+            response = self.requests.get(self._kernel_api_base, headers=self._headers, timeout=10)
+        except Exception as e:
+            raise RuntimeError(
+                f"Can't reach the Jupyter Server ({type(e).__name__}). Is the port forward up?"
+            ) from None
+        if response.status_code == 404:
+            raise RuntimeError(
+                "This kernel is gone from the server (shut down, or the server restarted): "
+                "<leader>jc connects to a new one"
+            )
+        if not response.ok:
+            raise RuntimeError(f"The Jupyter Server answered HTTP {response.status_code}")
+        self.connection_error = None
+        try:
+            self.start_channels()
+        except Exception as e:
+            self.connection_error = f"Lost connection to Jupyter Server: {e}"
+            raise RuntimeError(f"Couldn't reconnect to the kernel: {e}") from None
+
     def _send(self, msg: Dict[str, Any]) -> None:
         if self.connection_error:
-            raise RuntimeError(self.connection_error)
-        self._socket.send(json.dumps(msg))
+            # the connection dropped earlier: reconnect to the same kernel, then send
+            self.reconnect()
+        try:
+            self._socket.send(json.dumps(msg))
+        except Exception:
+            # dropped just now (not noticed yet by the receiving thread): one more try
+            self.connection_error = "connection dropped"
+            self.reconnect()
+            self._socket.send(json.dumps(msg))
 
     def execute(self, code: str) -> str:
         msg = self._make_msg(
